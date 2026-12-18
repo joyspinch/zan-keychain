@@ -1,0 +1,12 @@
+{
+  "keychain_core": {
+    "arc": true,
+    "out": "tests/conformance/keychain_core.out",
+    "src": "tests/conformance/keychain_core.zan"
+  },
+  "keychain_jobs_config_round19": {
+    "arc": true,
+    "out": "tests/conformance/keychain_jobs_config_round19.out",
+    "src": "tests/conformance/keychain_jobs_config_round19.zan"
+  }
+}
