@@ -13,7 +13,7 @@ public class PlatformKeychainStore : IKeychainStore {
         return "macOS.Security.Keychain";
 #elif WINDOWS
         return "Windows.CredMan";
-#elif LINUX
+#elif LINUX && !ANDROID && !OHOS
         return "Linux.SecretService";
 #else
         return "Unsupported.Keychain";
@@ -233,7 +233,7 @@ public class PlatformKeychainStore : IKeychainStore {
         }
         if (fnFree != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnFree, credPtr); }
         return result;
-#elif LINUX
+#elif LINUX && !ANDROID && !OHOS
         List<string> args = new List<string>();
         args.Add("lookup");
         args.Add("service");
@@ -301,7 +301,7 @@ public class PlatformKeychainStore : IKeychainStore {
         int rc = NativeMemory.InvokeWithCC<int>("c", fnDel, targetPtr, 1, 0);
         Marshal.FreeHGlobal(targetPtr);
         return rc != 0;
-#elif LINUX
+#elif LINUX && !ANDROID && !OHOS
         List<string> args = new List<string>();
         args.Add("clear");
         args.Add("service");
