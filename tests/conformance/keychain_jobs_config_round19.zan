@@ -4,7 +4,6 @@ using System.Text;
 using Zan.Configuration;
 using Zan.Jobs;
 using Zan.Keychain;
-using Zan.Keychain.Testing;
 
 public class Program {
     private static string RepeatStr(string s, int n) {
@@ -15,11 +14,10 @@ public class Program {
 
     public static int Main() {
         // 1. Zan.Keychain: key collision fix, control char rejection, length bounds, delete zeroing
-        MockKeychainStore mock = new MockKeychainStore();
-        Keychain kc = new Keychain(mock);
+        Keychain kc = Keychain.CreateInMemory();
         kc.Set("a:b", "c", "val1");
         kc.Set("a", "b:c", "val2");
-        Console.WriteLine("kc_nocollide=" + (kc.Get("a:b", "c") == "val1" && kc.Get("a", "b:c") == "val2" && mock.Count == 2 ? "1" : "0"));
+        Console.WriteLine("kc_nocollide=" + (kc.Get("a:b", "c") == "val1" && kc.Get("a", "b:c") == "val2" && kc.Count == 2 ? "1" : "0"));
 
         bool kcBadCtrl = false;
         try { kc.Set("svc\nbad", "acc", "v"); } catch (KeychainException ex) { kcBadCtrl = ex.Code == KeychainError.InvalidArgument; }
@@ -30,10 +28,10 @@ public class Program {
         try { kc.Set(longKey, "acc", "v"); } catch (KeychainException ex) { kcBadLong = ex.Code == KeychainError.InvalidArgument; }
         Console.WriteLine("kc_long_reject=" + (kcBadLong ? "1" : "0"));
 
-        PlatformKeychainStore native = new PlatformKeychainStore();
+        Keychain native = new Keychain();
         bool nativeBadSet = false;
-        try { native.SetSecret("svc\r\n", "acc", new byte[1]); } catch (KeychainException ex) { nativeBadSet = ex.Code == KeychainError.InvalidArgument; }
-        Console.WriteLine("kc_native_ctrl=" + (nativeBadSet && native.GetSecret("svc\n", "acc") == null && !native.DeleteSecret("svc\r", "acc") && !native.HasSecret("svc\n", "acc") ? "1" : "0"));
+        try { native.SetBytes("svc\r\n", "acc", new byte[1]); } catch (KeychainException ex) { nativeBadSet = ex.Code == KeychainError.InvalidArgument; }
+        Console.WriteLine("kc_native_ctrl=" + (nativeBadSet && native.GetBytes("svc\n", "acc") == null && !native.Delete("svc\r", "acc") && !native.Has("svc\n", "acc") ? "1" : "0"));
 
         bool delOk = kc.Delete("a:b", "c");
         Console.WriteLine("kc_del=" + (delOk && !kc.Has("a:b", "c") && kc.Has("a", "b:c") ? "1" : "0"));
@@ -76,7 +74,6 @@ public class Program {
         try { new JsonFileConfigurationProvider(tmpDir).Load(); } catch (IOException ex) { jsonDirReject = true; }
         Console.WriteLine("json_dir_reject=" + (jsonDirReject ? "1" : "0"));
 
-        // Valid .env & .json round-trip
         string envPath = tmpDir + "/app.env";
         string jsonPath = tmpDir + "/app.json";
         File.WriteAllText(envPath, "APP__NAME=zan-r19\n");
@@ -91,7 +88,6 @@ public class Program {
         jsonProv.TryGet("app:port", out jsonVal);
         Console.WriteLine("cfg_valid=" + (envVal == "zan-r19" && jsonVal == "8080" ? "1" : "0"));
 
-        // Deeply nested JSON (> 128 levels) rejected cleanly
         string deepPath = tmpDir + "/deep.json";
         StringBuilder deepSb = new StringBuilder();
         for (int i = 0; i < 140; i = i + 1) { deepSb.Append("{\"a\":"); }
