@@ -1,7 +1,10 @@
 name = "Zan.Keychain"
 namespace_root = "Zan.Keychain"
 version = "0.1.0"
-description = "Cross-platform OS credential and secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service) for Zan"
+description = "Cross-platform OS credential and secret storage (macOS Keychain, Windows Credential Manager + DPAPI, Linux Secret Service, and AES-256-GCM zero-plaintext local vault fallback) for Zan"
 author = "Zan Standard Library Team"
 license = "LicenseRef-Zan-MIT-Custom"
-capabilities = ["Native", "Process"]
+capabilities = ["Native", "Process", "File"]
+
+[dependencies]
+Zan.Security = { version = "^1.0.0", source = "github:joyspinch/zan-security#main" }

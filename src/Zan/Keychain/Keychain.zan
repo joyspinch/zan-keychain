@@ -1,29 +1,69 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Zan.Security.Cryptography;
 
 namespace Zan.Keychain;
 
-// 跨平台系统钥匙串（单层扁平门面：默认直连 macOS Security.framework、Windows Advapi32.dll、Linux secret-tool；支持无头内存隔离存储）。
+// 跨平台系统钥匙串（单层扁平门面）：
+//   1. 优先直连操作系统原生凭据库（macOS Security.framework、Windows Advapi32 CredMan、Linux secret-tool）；
+//   2. 原生凭据库不可用（无头 Linux、沙盒环境、便携目录或超长凭据）时，自动回退至零明文加密保险箱
+//      （Windows Crypt32 DPAPI 保护主密钥 + POSIX 0600 CSPRNG 256-bit 主密钥 + 绑定 service|account AAD 的 AES-256-GCM）；
+//   3. 支持 CreateInMemory() 纯内存无头隔离与 CreateVaultOnly(dir) 便携加密目录隔离。
 public class Keychain {
     private const int MaxKeyLength = 4096;
     private const int MaxSecretBytes = 16777216;
+    private const string VaultEnvelopePrefix = "ZANKCV1:";
+
+    private static Keychain? sharedInstance = null;
+    private static readonly object sharedLock = new object();
 
     private readonly bool inMemory;
+    private readonly bool vaultOnly;
+    private string customVaultDir = "";
+    private string cachedVaultMasterKey = "";
     private readonly object sync = new object();
-    private Dict<string, KeychainItem> memItems;
+    private readonly Dictionary<string, KeychainItem> memItems = new Dictionary<string, KeychainItem>();
 
     public Keychain(bool inMemory = false) {
         this.inMemory = inMemory;
-        if (inMemory) {
-            this.memItems = new Dict<string, KeychainItem>();
+        this.vaultOnly = false;
+    }
+
+    private Keychain(bool inMemory, bool vaultOnly, string vaultDir) {
+        this.inMemory = inMemory;
+        this.vaultOnly = vaultOnly;
+        this.customVaultDir = vaultDir != null ? vaultDir.Trim() : "";
+    }
+
+    public static Keychain Shared() {
+        Keychain? cur = Keychain.sharedInstance;
+        if (cur != null) { return cur; }
+        lock (Keychain.sharedLock) {
+            if (Keychain.sharedInstance == null) {
+                Keychain.sharedInstance = new Keychain(false);
+            }
+            return Keychain.sharedInstance!;
         }
     }
 
     public static Keychain CreateInMemory() {
         return new Keychain(true);
+    }
+
+    public static Keychain CreateVaultOnly(string vaultDir) {
+        return new Keychain(false, true, vaultDir);
+    }
+
+    public Keychain WithVaultDir(string vaultDir) {
+        lock (this.sync) {
+            this.customVaultDir = vaultDir != null ? vaultDir.Trim() : "";
+            this.cachedVaultMasterKey = "";
+        }
+        return this;
     }
 
     public int Count {
@@ -36,19 +76,20 @@ public class Keychain {
     public string StoreName {
         get {
             if (this.inMemory) { return "Mock.Keychain"; }
+            if (this.vaultOnly) { return "EncryptedVault.Keychain"; }
 #if MACOS
             return "macOS.Security.Keychain";
 #elif WINDOWS
-            return "Windows.CredMan";
+            return "Windows.CredMan+DPAPI";
 #elif LINUX && !ANDROID && !OHOS
-            return "Linux.SecretService";
+            return "Linux.SecretService+Vault";
 #else
-            return "Unsupported.Keychain";
+            return "EncryptedVault.Keychain";
 #endif
         }
     }
 
-    public static bool IsValidKeyPart(string value) {
+    public static bool IsValidKeyPart(string? value) {
         if (value == null || value.Length == 0 || value.Length > Keychain.MaxKeyLength) {
             return false;
         }
@@ -64,25 +105,259 @@ public class Keychain {
         return Convert.ToString(service.Length) + ":" + service + ":" + account;
     }
 
-    public bool Set(string service, string account, string secret) {
-        byte[] bytes = Encoding.UTF8.GetBytes(secret != null ? secret : "");
-        return this.SetBytes(service, account, bytes);
+    private string ResolveVaultDir() {
+        if (this.customVaultDir.Length > 0) {
+            return this.customVaultDir.Replace("\\", "/");
+        }
+        string? envDir = Environment.GetEnvironmentVariable("ZAN_KEYCHAIN_VAULT_DIR");
+        if (envDir != null && envDir.Trim().Length > 0) {
+            return envDir.Trim().Replace("\\", "/");
+        }
+#if WINDOWS
+        string? localApp = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (localApp != null && localApp.Trim().Length > 0) {
+            return Path.Combine(Path.Combine(localApp.Trim(), "ZanKeychain"), "vault").Replace("\\", "/");
+        }
+#endif
+        string? home = Environment.GetEnvironmentVariable("HOME");
+        if (home == null || home.Trim().Length == 0) {
+            home = Environment.GetEnvironmentVariable("USERPROFILE");
+        }
+        if (home != null && home.Trim().Length > 0) {
+            return Path.Combine(Path.Combine(home.Trim(), ".zan-keychain"), "vault").Replace("\\", "/");
+        }
+        return "";
     }
 
-    public bool SetBytes(string service, string account, byte[] secret) {
-        if (!Keychain.IsValidKeyPart(service) ||
-            !Keychain.IsValidKeyPart(account) ||
-            secret == null ||
-            secret.Length > Keychain.MaxSecretBytes) {
-            throw new KeychainException(KeychainError.InvalidArgument, "Service, account, and secret are required and must be within valid bounds.");
+    private string VaultEntryPath(string vaultDir, string service, string account) {
+        string raw = Keychain.MakeKey(service, account);
+        byte[] digest = Sha256.Hash(raw, raw.Length);
+        return vaultDir + "/" + Hex.Encode(digest, 32) + ".vlt";
+    }
+
+#if WINDOWS
+    private static byte[]? DpapiTransform(byte[] input, bool protect) {
+        if (input == null || input.Length == 0) { return null; }
+        nint crypt = Interop.Load("Crypt32.dll");
+        nint kernel = Interop.Load("Kernel32.dll");
+        if (crypt == (nint)0) { return null; }
+        nint fn = Interop.Symbol(crypt, protect ? "CryptProtectData" : "CryptUnprotectData");
+        nint fnLocalFree = kernel != (nint)0 ? Interop.Symbol(kernel, "LocalFree") : (nint)0;
+        if (fn == (nint)0) { return null; }
+
+        nint inBuf = NativeMemory.Alloc(input.Length);
+        nint inBlob = NativeMemory.Alloc(16);
+        nint outBlob = NativeMemory.Alloc(16);
+        if (inBuf == (nint)0 || inBlob == (nint)0 || outBlob == (nint)0) {
+            if (outBlob != (nint)0) { NativeMemory.Free(outBlob); }
+            if (inBlob != (nint)0) { NativeMemory.Free(inBlob); }
+            if (inBuf != (nint)0) { NativeMemory.Free(inBuf); }
+            return null;
         }
-        if (this.inMemory) {
-            string key = Keychain.MakeKey(service, account);
-            lock (this.sync) {
-                this.memItems[key] = new KeychainItem(service, account, secret);
-                return true;
+        nint outPtr = (nint)0;
+        int outLen = 0;
+        try {
+            NativeMemory.Copy(inBuf, (nint)input, input.Length);
+            NativeMemory.Fill(inBlob, 0, 16);
+            NativeMemory.Fill(outBlob, 0, 16);
+            Marshal.WriteInt32(inBlob, input.Length);
+            Marshal.WriteIntPtr(inBlob + 8, inBuf);
+
+            int rc = protect
+                ? NativeMemory.InvokeWithCC<int>("c", fn, inBlob, (nint)0, (nint)0, (nint)0, (nint)0, 1, outBlob)
+                : NativeMemory.InvokeWithCC<int>("c", fn, inBlob, (nint)0, (nint)0, (nint)0, (nint)0, 1, outBlob);
+            outLen = Marshal.ReadInt32(outBlob);
+            outPtr = Marshal.ReadIntPtr(outBlob + 8);
+            if (rc == 0 || outPtr == (nint)0 || outLen <= 0 || outLen > Keychain.MaxSecretBytes) {
+                return null;
+            }
+            byte[] result = new byte[outLen];
+            NativeMemory.Copy((nint)result, outPtr, outLen);
+            return result;
+        } finally {
+            if (outPtr != (nint)0) {
+                if (outLen > 0) { NativeMemory.Fill(outPtr, 0, outLen); }
+                if (fnLocalFree != (nint)0) { NativeMemory.InvokeWithCC<nint>("c", fnLocalFree, outPtr); }
+            }
+            NativeMemory.Fill(inBuf, 0, input.Length);
+            NativeMemory.Free(outBlob);
+            NativeMemory.Free(inBlob);
+            NativeMemory.Free(inBuf);
+        }
+    }
+#endif
+
+    private static bool WritePrivateAtomic(string targetPath, string content) {
+        try {
+            string? dir = Path.GetDirectoryName(targetPath);
+            if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+                File.SetPermissions(dir, 448);
+            }
+            byte[]? rnd = RandomNumberGenerator.GetBytes(6);
+            string suffix = (rnd != null && rnd.Length >= 6) ? Hex.Encode(rnd, 6) : "tmp";
+            string tmp = targetPath + "." + suffix + ".tmp";
+            byte[] raw = Encoding.UTF8.GetBytes(content);
+            File.WriteNewBytes(tmp, raw);
+            File.SetPermissions(tmp, 384);
+            File.Move(tmp, targetPath, true);
+            File.SetPermissions(targetPath, 384);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    private string GetOrCreateVaultMasterKey(string vaultDir) {
+        if (this.cachedVaultMasterKey.Length == 32) {
+            return this.cachedVaultMasterKey;
+        }
+        if (vaultDir.Length == 0) { return ""; }
+        try {
+            if (!Directory.Exists(vaultDir)) {
+                Directory.CreateDirectoryRecursive(vaultDir);
+                File.SetPermissions(vaultDir, 448);
+            }
+            string keyPath = vaultDir + "/.master.key";
+            if (File.Exists(keyPath)) {
+                long sz = File.GetSize64(keyPath);
+                if (sz > 0L && sz <= 65536L) {
+                    string stored = File.ReadAllText(keyPath).Trim();
+#if WINDOWS
+                    if (stored.StartsWith("DPAPI1:")) {
+                        string hex = stored.Substring(7);
+                        if (hex.Length > 0 && (hex.Length % 2) == 0) {
+                            byte[] enc = Hex.Decode(hex);
+                            byte[]? raw = Keychain.DpapiTransform(enc, false);
+                            if (raw != null && raw.Length == 32) {
+                                this.cachedVaultMasterKey = raw.ToStr(0, 32);
+                                return this.cachedVaultMasterKey;
+                            }
+                        }
+                    }
+#endif
+                    string rawHex = stored.StartsWith("RAW1:") ? stored.Substring(5) : stored;
+                    if (rawHex.Length == 64) {
+                        byte[] decoded = Hex.Decode(rawHex);
+                        if (decoded.Length >= 32) {
+                            this.cachedVaultMasterKey = decoded.ToStr(0, 32);
+                            return this.cachedVaultMasterKey;
+                        }
+                    }
+                }
+            }
+
+            byte[]? fresh = RandomNumberGenerator.GetBytes(32);
+            if (fresh == null || fresh.Length < 32) { return ""; }
+            byte[] key32 = new byte[32];
+            NativeMemory.Copy((nint)key32, (nint)fresh, 32);
+            string payload = "RAW1:" + Hex.Encode(key32, 32) + "\n";
+#if WINDOWS
+            byte[]? protectedBlob = Keychain.DpapiTransform(key32, true);
+            if (protectedBlob != null && protectedBlob.Length > 0) {
+                payload = "DPAPI1:" + Hex.Encode(protectedBlob, protectedBlob.Length) + "\n";
+            }
+#endif
+            if (!Keychain.WritePrivateAtomic(keyPath, payload)) {
+                return "";
+            }
+            this.cachedVaultMasterKey = key32.ToStr(0, 32);
+            return this.cachedVaultMasterKey;
+        } catch (Exception) {
+            return "";
+        }
+    }
+
+    private bool VaultSetBytes(string service, string account, byte[] secret) {
+        lock (this.sync) {
+            string vaultDir = this.ResolveVaultDir();
+            string masterKey = this.GetOrCreateVaultMasterKey(vaultDir);
+            if (masterKey.Length != 32) { return false; }
+            byte[]? iv = RandomNumberGenerator.GetBytes(12);
+            if (iv == null || iv.Length < 12) { return false; }
+            string ivStr = iv.ToStr(0, 12);
+            string aad = "zan-kc-v1|" + Keychain.MakeKey(service, account);
+            string ptStr = secret.Length > 0 ? secret.ToStr(0, secret.Length) : "";
+            byte[] tagBuf = new byte[16];
+            string tagStr = tagBuf;
+            byte[]? ct = AesGcm.Encrypt(masterKey, 32, ivStr, aad, aad.Length, ptStr, secret.Length, tagStr);
+            if (ct == null) { return false; }
+            string env = Keychain.VaultEnvelopePrefix
+                + Hex.Encode(iv, 12) + ":"
+                + Hex.Encode(tagStr, 16) + ":"
+                + (secret.Length > 0 ? Hex.Encode(ct, secret.Length) : "");
+            string path = this.VaultEntryPath(vaultDir, service, account);
+            return Keychain.WritePrivateAtomic(path, env);
+        }
+    }
+
+    private byte[]? VaultGetBytes(string service, string account) {
+        lock (this.sync) {
+            string vaultDir = this.ResolveVaultDir();
+            if (vaultDir.Length == 0) { return null; }
+            string path = this.VaultEntryPath(vaultDir, service, account);
+            if (!File.Exists(path)) { return null; }
+            try {
+                long sz = File.GetSize64(path);
+                if (sz <= 0L || sz > (long)(Keychain.MaxSecretBytes * 2 + 256)) { return null; }
+                string raw = File.ReadAllText(path).Trim();
+                if (!raw.StartsWith(Keychain.VaultEnvelopePrefix)) { return null; }
+                string body = raw.Substring(Keychain.VaultEnvelopePrefix.Length);
+                int c1 = body.IndexOf(":");
+                if (c1 != 24) { return null; }
+                int c2 = body.IndexOf(":", c1 + 1);
+                if (c2 != 57) { return null; }
+                string ivHex = body.Substring(0, 24);
+                string tagHex = body.Substring(25, 32);
+                string ctHex = body.Substring(58);
+                if ((ctHex.Length % 2) != 0) { return null; }
+                int ctLen = ctHex.Length / 2;
+                if (ctLen > Keychain.MaxSecretBytes) { return null; }
+
+                string masterKey = this.GetOrCreateVaultMasterKey(vaultDir);
+                if (masterKey.Length != 32) { return null; }
+
+                byte[] ivBytes = Hex.Decode(ivHex);
+                byte[] tagBytes = Hex.Decode(tagHex);
+                if (ivBytes.Length < 12 || tagBytes.Length < 16) { return null; }
+                string ivStr = ivBytes.ToStr(0, 12);
+                string tagStr = tagBytes.ToStr(0, 16);
+                string ctStr = "";
+                if (ctLen > 0) {
+                    byte[] ctBytes = Hex.Decode(ctHex);
+                    if (ctBytes.Length < ctLen) { return null; }
+                    ctStr = ctBytes.ToStr(0, ctLen);
+                }
+                string aad = "zan-kc-v1|" + Keychain.MakeKey(service, account);
+                List<int> ok = new List<int>();
+                ok.Add(0);
+                byte[]? pt = AesGcm.Decrypt(masterKey, 32, ivStr, aad, aad.Length, ctStr, ctLen, tagStr, ok);
+                if (pt == null || ok[0] != -1) { return null; }
+                byte[] exact = new byte[ctLen];
+                if (ctLen > 0) { NativeMemory.Copy((nint)exact, (nint)pt, ctLen); }
+                return exact;
+            } catch (Exception) {
+                return null;
             }
         }
+    }
+
+    private bool VaultDelete(string service, string account) {
+        lock (this.sync) {
+            string vaultDir = this.ResolveVaultDir();
+            if (vaultDir.Length == 0) { return false; }
+            string path = this.VaultEntryPath(vaultDir, service, account);
+            if (!File.Exists(path)) { return false; }
+            try {
+                File.Delete(path);
+                return !File.Exists(path);
+            } catch (Exception) {
+                return false;
+            }
+        }
+    }
+
+    private bool NativeSetBytes(string service, string account, byte[] secret) {
 #if MACOS
         nint sec = Interop.Load("/System/Library/Frameworks/Security.framework/Security");
         nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
@@ -153,6 +428,7 @@ public class Keychain {
             NativeMemory.Free(svcPtr);
         }
 #elif WINDOWS
+        if (secret.Length > 2560) { return false; }
         nint adv = Interop.Load("Advapi32.dll");
         if (adv == (nint)0) { return false; }
         nint fnWrite = Interop.Symbol(adv, "CredWriteA");
@@ -190,33 +466,7 @@ public class Keychain {
 #endif
     }
 
-    public string Get(string service, string account) {
-        byte[] raw = this.GetBytes(service, account);
-        if (raw == null) {
-            throw new KeychainException(KeychainError.NotFound, "Secret not found for " + service + "/" + account);
-        }
-        return Encoding.UTF8.GetString(raw);
-    }
-
-    public string TryGet(string service, string account, string fallback = "") {
-        byte[] raw = this.GetBytes(service, account);
-        return raw != null ? Encoding.UTF8.GetString(raw) : fallback;
-    }
-
-    public byte[] GetBytes(string service, string account) {
-        if (!Keychain.IsValidKeyPart(service) || !Keychain.IsValidKeyPart(account)) {
-            return null;
-        }
-        if (this.inMemory) {
-            string key = Keychain.MakeKey(service, account);
-            lock (this.sync) {
-                if (!this.memItems.ContainsKey(key)) { return null; }
-                byte[] src = this.memItems[key].Secret;
-                byte[] copy = new byte[src.Length];
-                if (src.Length > 0) { NativeMemory.Copy((nint)copy, (nint)src, src.Length); }
-                return copy;
-            }
-        }
+    private byte[]? NativeGetBytes(string service, string account) {
 #if MACOS
         nint sec = Interop.Load("/System/Library/Frameworks/Security.framework/Security");
         if (sec == (nint)0) { return null; }
@@ -311,36 +561,7 @@ public class Keychain {
 #endif
     }
 
-    public bool Has(string service, string account) {
-        if (!Keychain.IsValidKeyPart(service) || !Keychain.IsValidKeyPart(account)) { return false; }
-        if (this.inMemory) {
-            string key = Keychain.MakeKey(service, account);
-            lock (this.sync) { return this.memItems.ContainsKey(key); }
-        }
-        byte[] raw = this.GetBytes(service, account);
-        if (raw == null) { return false; }
-        if (raw.Length > 0) {
-            NativeMemory.Fill((nint)raw, 0, raw.Length);
-        }
-        return true;
-    }
-
-    public bool Delete(string service, string account) {
-        if (!Keychain.IsValidKeyPart(service) || !Keychain.IsValidKeyPart(account)) {
-            return false;
-        }
-        if (this.inMemory) {
-            string key = Keychain.MakeKey(service, account);
-            lock (this.sync) {
-                if (!this.memItems.ContainsKey(key)) { return false; }
-                KeychainItem item = this.memItems[key];
-                if (item != null && item.Secret != null && item.Secret.Length > 0) {
-                    NativeMemory.Fill((nint)item.Secret, 0, item.Secret.Length);
-                }
-                this.memItems.Remove(key);
-                return true;
-            }
-        }
+    private bool NativeDelete(string service, string account) {
 #if MACOS
         nint sec = Interop.Load("/System/Library/Frameworks/Security.framework/Security");
         nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
@@ -409,5 +630,101 @@ public class Keychain {
 #else
         return false;
 #endif
+    }
+
+    public bool Set(string service, string account, string? secret) {
+        byte[] bytes = Encoding.UTF8.GetBytes(secret != null ? secret : "");
+        return this.SetBytes(service, account, bytes);
+    }
+
+    public bool SetBytes(string service, string account, byte[] secret) {
+        if (!Keychain.IsValidKeyPart(service) ||
+            !Keychain.IsValidKeyPart(account) ||
+            secret == null ||
+            secret.Length > Keychain.MaxSecretBytes) {
+            throw new KeychainException(KeychainError.InvalidArgument, "Service, account, and secret are required and must be within valid bounds.");
+        }
+        if (this.inMemory) {
+            string key = Keychain.MakeKey(service, account);
+            lock (this.sync) {
+                this.memItems[key] = new KeychainItem(service, account, secret);
+                return true;
+            }
+        }
+        if (!this.vaultOnly && this.NativeSetBytes(service, account, secret)) {
+            this.VaultDelete(service, account);
+            return true;
+        }
+        return this.VaultSetBytes(service, account, secret);
+    }
+
+    public string Get(string service, string account) {
+        byte[]? raw = this.GetBytes(service, account);
+        if (raw == null) {
+            throw new KeychainException(KeychainError.NotFound, "Secret not found for " + service + "/" + account);
+        }
+        return Encoding.UTF8.GetString(raw);
+    }
+
+    public string TryGet(string service, string account, string fallback = "") {
+        byte[]? raw = this.GetBytes(service, account);
+        return raw != null ? Encoding.UTF8.GetString(raw) : fallback;
+    }
+
+    public byte[]? GetBytes(string service, string account) {
+        if (!Keychain.IsValidKeyPart(service) || !Keychain.IsValidKeyPart(account)) {
+            return null;
+        }
+        if (this.inMemory) {
+            string key = Keychain.MakeKey(service, account);
+            lock (this.sync) {
+                if (!this.memItems.ContainsKey(key)) { return null; }
+                KeychainItem item = this.memItems[key];
+                byte[] src = item.Secret;
+                byte[] copy = new byte[src.Length];
+                if (src.Length > 0) { NativeMemory.Copy((nint)copy, (nint)src, src.Length); }
+                return copy;
+            }
+        }
+        if (!this.vaultOnly) {
+            byte[]? native = this.NativeGetBytes(service, account);
+            if (native != null) { return native; }
+        }
+        return this.VaultGetBytes(service, account);
+    }
+
+    public bool Has(string service, string account) {
+        if (!Keychain.IsValidKeyPart(service) || !Keychain.IsValidKeyPart(account)) { return false; }
+        if (this.inMemory) {
+            string key = Keychain.MakeKey(service, account);
+            lock (this.sync) { return this.memItems.ContainsKey(key); }
+        }
+        byte[]? raw = this.GetBytes(service, account);
+        if (raw == null) { return false; }
+        if (raw.Length > 0) {
+            NativeMemory.Fill((nint)raw, 0, raw.Length);
+        }
+        return true;
+    }
+
+    public bool Delete(string service, string account) {
+        if (!Keychain.IsValidKeyPart(service) || !Keychain.IsValidKeyPart(account)) {
+            return false;
+        }
+        if (this.inMemory) {
+            string key = Keychain.MakeKey(service, account);
+            lock (this.sync) {
+                if (!this.memItems.ContainsKey(key)) { return false; }
+                KeychainItem item = this.memItems[key];
+                if (item.Secret.Length > 0) {
+                    NativeMemory.Fill((nint)item.Secret, 0, item.Secret.Length);
+                }
+                this.memItems.Remove(key);
+                return true;
+            }
+        }
+        bool nativeRemoved = !this.vaultOnly && this.NativeDelete(service, account);
+        bool vaultRemoved = this.VaultDelete(service, account);
+        return nativeRemoved || vaultRemoved;
     }
 }

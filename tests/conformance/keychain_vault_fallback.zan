@@ -1,0 +1,71 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Keychain;
+
+public class Program {
+    static void CleanDir(string dir) {
+        if (!Directory.Exists(dir)) { return; }
+        List<string> files = Directory.GetFileNames(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string p = dir + "/" + files[i];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+        try { Directory.Delete(dir); } catch (Exception) { }
+    }
+
+    public static int Main() {
+        string dir = "_scratch/kc_vault_" + Convert.ToString(Environment.ProcessId);
+        CleanDir(dir);
+        try {
+            Keychain w = Keychain.CreateVaultOnly(dir);
+            bool setA = w.Set("com.zan.commercial", "acc_alpha", "pat_super_secret_token_2026");
+            bool setB = w.Set("com.zan.commercial", "acc_beta", "other_secret_value_999");
+
+            // 重新实例化读取，验证跨进程/重启持久性与磁盘零明文
+            Keychain r = Keychain.CreateVaultOnly(dir);
+            string gotA = r.TryGet("com.zan.commercial", "acc_alpha", "MISS");
+            string gotB = r.TryGet("com.zan.commercial", "acc_beta", "MISS");
+
+            bool zeroPlaintext = true;
+            List<string> names = Directory.GetFileNames(dir);
+            string firstVlt = "";
+            string secondVlt = "";
+            for (int i = 0; i < names.Count; i = i + 1) {
+                string full = dir + "/" + names[i];
+                string content = File.ReadAllText(full);
+                if (content.IndexOf("pat_super_secret_token_2026") >= 0 ||
+                    content.IndexOf("other_secret_value_999") >= 0 ||
+                    content.IndexOf("acc_alpha") >= 0 ||
+                    content.IndexOf("com.zan.commercial") >= 0) {
+                    zeroPlaintext = false;
+                }
+                if (names[i].EndsWith(".vlt")) {
+                    if (firstVlt.Length == 0) { firstVlt = full; }
+                    else if (secondVlt.Length == 0) { secondVlt = full; }
+                }
+            }
+            Console.WriteLine("persist=" + (setA && setB ? "1" : "0") + "|" + gotA + "|" + gotB + "|zero_plain=" + (zeroPlaintext ? "1" : "0"));
+
+            // 跨账户密文移植攻击（交换两个 .vlt 文件内容）：绑定 service|account AAD 必须拒绝解密
+            bool swapRejected = false;
+            if (firstVlt.Length > 0 && secondVlt.Length > 0) {
+                string raw1 = File.ReadAllText(firstVlt);
+                string raw2 = File.ReadAllText(secondVlt);
+                File.WriteAllText(firstVlt, raw2);
+                File.WriteAllText(secondVlt, raw1);
+                string swapA = r.TryGet("com.zan.commercial", "acc_alpha", "AAD_REJECT");
+                string swapB = r.TryGet("com.zan.commercial", "acc_beta", "AAD_REJECT");
+                swapRejected = (swapA == "AAD_REJECT" && swapB == "AAD_REJECT");
+            }
+            Console.WriteLine("aad_guard=" + (swapRejected ? "1" : "0"));
+
+            bool delA = r.Delete("com.zan.commercial", "acc_alpha");
+            bool hasAfter = r.Has("com.zan.commercial", "acc_alpha");
+            Console.WriteLine("delete=" + (delA ? "1" : "0") + "|" + (hasAfter ? "1" : "0"));
+            return 0;
+        } finally {
+            CleanDir(dir);
+        }
+    }
+}

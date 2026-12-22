@@ -16,7 +16,7 @@ public class Program {
         byte[] rawKey = new byte[4];
         rawKey[0] = 0xDE; rawKey[1] = 0xAD; rawKey[2] = 0xBE; rawKey[3] = 0xEF;
         kc.SetBytes("com.zan.ble", "ltk-01", rawKey);
-        byte[] gotRaw = kc.GetBytes("com.zan.ble", "ltk-01");
+        byte[]? gotRaw = kc.GetBytes("com.zan.ble", "ltk-01");
         int rawOk = (gotRaw != null && gotRaw.Length == 4 && (gotRaw[0] & 255) == 0xDE && (gotRaw[3] & 255) == 0xEF) ? 1 : 0;
         Console.WriteLine("bytes=" + rawOk.ToString() + "|" + kc.Count.ToString());
 
