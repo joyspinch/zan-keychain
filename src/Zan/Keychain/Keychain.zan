@@ -104,47 +104,54 @@ public class Keychain {
             if (svcPtr != (nint)0) { NativeMemory.Free(svcPtr); }
             return false;
         }
-        NativeMemory.Copy(svcPtr, (nint)svcBytes, svcBytes.Length);
-        NativeMemory.Copy(accPtr, (nint)accBytes, accBytes.Length);
-        if (secPtr != (nint)0) { NativeMemory.Copy(secPtr, (nint)secret, secret.Length); }
+        try {
+            NativeMemory.Copy(svcPtr, (nint)svcBytes, svcBytes.Length);
+            NativeMemory.Copy(accPtr, (nint)accBytes, accBytes.Length);
+            if (secPtr != (nint)0) { NativeMemory.Copy(secPtr, (nint)secret, secret.Length); }
 
-        bool ok = false;
-        if (fnFind != (nint)0 && fnMod != (nint)0) {
-            nint itemRefOut = NativeMemory.Alloc(8);
-            if (itemRefOut != (nint)0) {
-                Marshal.WriteIntPtr(itemRefOut, (nint)0);
-                int findStatus = NativeMemory.InvokeWithCC<int>(
-                    "c", fnFind,
-                    (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
-                    (nint)0, (nint)0, itemRefOut);
-                nint itemRef = Marshal.ReadIntPtr(itemRefOut);
-                NativeMemory.Free(itemRefOut);
-                if (findStatus == 0 && itemRef != (nint)0) {
-                    int modStatus = NativeMemory.InvokeWithCC<int>("c", fnMod, itemRef, (nint)0, secret.Length, secPtr);
-                    if (fnRelease != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnRelease, itemRef); }
-                    ok = modStatus == 0;
-                } else {
-                    int addStatus = NativeMemory.InvokeWithCC<int>(
-                        "c", fnAdd,
+            if (fnFind != (nint)0 && fnMod != (nint)0) {
+                nint itemRefOut = NativeMemory.Alloc(8);
+                if (itemRefOut == (nint)0) { return false; }
+                int findStatus = -1;
+                nint itemRef = (nint)0;
+                try {
+                    Marshal.WriteIntPtr(itemRefOut, (nint)0);
+                    findStatus = NativeMemory.InvokeWithCC<int>(
+                        "c", fnFind,
                         (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
-                        secret.Length, secPtr, (nint)0);
-                    ok = addStatus == 0;
+                        (nint)0, (nint)0, itemRefOut);
+                    itemRef = Marshal.ReadIntPtr(itemRefOut);
+                } finally {
+                    NativeMemory.Free(itemRefOut);
                 }
+                if (findStatus == 0 && itemRef != (nint)0) {
+                    try {
+                        int modStatus = NativeMemory.InvokeWithCC<int>("c", fnMod, itemRef, (nint)0, secret.Length, secPtr);
+                        return modStatus == 0;
+                    } finally {
+                        if (fnRelease != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnRelease, itemRef); }
+                    }
+                }
+                int addStatus = NativeMemory.InvokeWithCC<int>(
+                    "c", fnAdd,
+                    (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
+                    secret.Length, secPtr, (nint)0);
+                return addStatus == 0;
+            } else {
+                int addStatus = NativeMemory.InvokeWithCC<int>(
+                    "c", fnAdd,
+                    (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
+                    secret.Length, secPtr, (nint)0);
+                return addStatus == 0;
             }
-        } else {
-            int addStatus = NativeMemory.InvokeWithCC<int>(
-                "c", fnAdd,
-                (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
-                secret.Length, secPtr, (nint)0);
-            ok = addStatus == 0;
+        } finally {
+            if (secPtr != (nint)0) {
+                NativeMemory.Fill(secPtr, 0, secret.Length);
+                NativeMemory.Free(secPtr);
+            }
+            NativeMemory.Free(accPtr);
+            NativeMemory.Free(svcPtr);
         }
-        if (secPtr != (nint)0) {
-            NativeMemory.Fill(secPtr, 0, secret.Length);
-            NativeMemory.Free(secPtr);
-        }
-        NativeMemory.Free(accPtr);
-        NativeMemory.Free(svcPtr);
-        return ok;
 #elif WINDOWS
         nint adv = Interop.Load("Advapi32.dll");
         if (adv == (nint)0) { return false; }
@@ -154,40 +161,30 @@ public class Keychain {
         nint targetPtr = Marshal.StringToHGlobalUtf8(target);
         nint userPtr = Marshal.StringToHGlobalUtf8(account);
         nint blobPtr = secret.Length > 0 ? NativeMemory.Alloc(secret.Length) : (nint)0;
-        if (secret.Length > 0 && blobPtr == (nint)0) {
-            Marshal.FreeHGlobal(userPtr);
-            Marshal.FreeHGlobal(targetPtr);
-            return false;
-        }
-        if (blobPtr != (nint)0) { NativeMemory.Copy(blobPtr, (nint)secret, secret.Length); }
-
         nint cred = NativeMemory.Alloc(80);
-        if (cred == (nint)0) {
+        try {
+            if (targetPtr == (nint)0 || userPtr == (nint)0 || cred == (nint)0 || (secret.Length > 0 && blobPtr == (nint)0)) {
+                return false;
+            }
+            if (blobPtr != (nint)0) { NativeMemory.Copy(blobPtr, (nint)secret, secret.Length); }
+            NativeMemory.Fill(cred, 0, 80);
+            Marshal.WriteInt32(cred + 4, 1);
+            Marshal.WriteIntPtr(cred + 8, targetPtr);
+            Marshal.WriteInt32(cred + 32, secret.Length);
+            Marshal.WriteIntPtr(cred + 40, blobPtr);
+            Marshal.WriteInt32(cred + 48, 2);
+            Marshal.WriteIntPtr(cred + 72, userPtr);
+            int rc = NativeMemory.InvokeWithCC<int>("c", fnWrite, cred, 0);
+            return rc != 0;
+        } finally {
+            if (cred != (nint)0) { NativeMemory.Free(cred); }
             if (blobPtr != (nint)0) {
                 NativeMemory.Fill(blobPtr, 0, secret.Length);
                 NativeMemory.Free(blobPtr);
             }
-            Marshal.FreeHGlobal(userPtr);
-            Marshal.FreeHGlobal(targetPtr);
-            return false;
+            if (userPtr != (nint)0) { Marshal.FreeHGlobal(userPtr); }
+            if (targetPtr != (nint)0) { Marshal.FreeHGlobal(targetPtr); }
         }
-        NativeMemory.Fill(cred, 0, 80);
-        Marshal.WriteInt32(cred + 4, 1);
-        Marshal.WriteIntPtr(cred + 8, targetPtr);
-        Marshal.WriteInt32(cred + 32, secret.Length);
-        Marshal.WriteIntPtr(cred + 40, blobPtr);
-        Marshal.WriteInt32(cred + 48, 2);
-        Marshal.WriteIntPtr(cred + 72, userPtr);
-
-        int rc = NativeMemory.InvokeWithCC<int>("c", fnWrite, cred, 0);
-        NativeMemory.Free(cred);
-        if (blobPtr != (nint)0) {
-            NativeMemory.Fill(blobPtr, 0, secret.Length);
-            NativeMemory.Free(blobPtr);
-        }
-        Marshal.FreeHGlobal(userPtr);
-        Marshal.FreeHGlobal(targetPtr);
-        return rc != 0;
 #else
         return false;
 #endif
@@ -231,38 +228,41 @@ public class Keychain {
         byte[] accBytes = Encoding.UTF8.GetBytes(account);
         nint svcPtr = NativeMemory.Alloc(svcBytes.Length);
         nint accPtr = NativeMemory.Alloc(accBytes.Length);
-        NativeMemory.Copy(svcPtr, (nint)svcBytes, svcBytes.Length);
-        NativeMemory.Copy(accPtr, (nint)accBytes, accBytes.Length);
-
         nint lenOut = NativeMemory.Alloc(4);
         nint dataOut = NativeMemory.Alloc(8);
-        Marshal.WriteInt32(lenOut, 0);
-        Marshal.WriteIntPtr(dataOut, (nint)0);
-
-        int status = NativeMemory.InvokeWithCC<int>(
-            "c", fnFind,
-            (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
-            lenOut, dataOut, (nint)0);
-
-        byte[] result = null;
-        if (status == 0) {
-            int dataLen = Marshal.ReadInt32(lenOut);
-            nint dataPtr = Marshal.ReadIntPtr(dataOut);
-            if (dataLen >= 0 && dataLen <= Keychain.MaxSecretBytes) {
-                result = new byte[dataLen];
-                if (dataLen > 0 && dataPtr != (nint)0) {
-                    NativeMemory.Copy((nint)result, dataPtr, dataLen);
-                }
+        nint dataPtr = (nint)0;
+        try {
+            if (svcPtr == (nint)0 || accPtr == (nint)0 || lenOut == (nint)0 || dataOut == (nint)0) {
+                return null;
             }
+            NativeMemory.Copy(svcPtr, (nint)svcBytes, svcBytes.Length);
+            NativeMemory.Copy(accPtr, (nint)accBytes, accBytes.Length);
+            Marshal.WriteInt32(lenOut, 0);
+            Marshal.WriteIntPtr(dataOut, (nint)0);
+
+            int status = NativeMemory.InvokeWithCC<int>(
+                "c", fnFind,
+                (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
+                lenOut, dataOut, (nint)0);
+
+            if (status != 0) { return null; }
+            int dataLen = Marshal.ReadInt32(lenOut);
+            dataPtr = Marshal.ReadIntPtr(dataOut);
+            if (dataLen < 0 || dataLen > Keychain.MaxSecretBytes) { return null; }
+            byte[] result = new byte[dataLen];
+            if (dataLen > 0 && dataPtr != (nint)0) {
+                NativeMemory.Copy((nint)result, dataPtr, dataLen);
+            }
+            return result;
+        } finally {
             if (fnFree != (nint)0 && dataPtr != (nint)0) {
                 NativeMemory.InvokeWithCC<int>("c", fnFree, (nint)0, dataPtr);
             }
+            if (dataOut != (nint)0) { NativeMemory.Free(dataOut); }
+            if (lenOut != (nint)0) { NativeMemory.Free(lenOut); }
+            if (accPtr != (nint)0) { NativeMemory.Free(accPtr); }
+            if (svcPtr != (nint)0) { NativeMemory.Free(svcPtr); }
         }
-        NativeMemory.Free(dataOut);
-        NativeMemory.Free(lenOut);
-        NativeMemory.Free(accPtr);
-        NativeMemory.Free(svcPtr);
-        return result;
 #elif WINDOWS
         nint adv = Interop.Load("Advapi32.dll");
         if (adv == (nint)0) { return null; }
@@ -272,24 +272,30 @@ public class Keychain {
         string target = service + ":" + account;
         nint targetPtr = Marshal.StringToHGlobalUtf8(target);
         nint credOut = NativeMemory.Alloc(8);
-        Marshal.WriteIntPtr(credOut, (nint)0);
-        int rc = NativeMemory.InvokeWithCC<int>("c", fnRead, targetPtr, 1, 0, credOut);
-        nint credPtr = Marshal.ReadIntPtr(credOut);
-        NativeMemory.Free(credOut);
-        Marshal.FreeHGlobal(targetPtr);
+        int rc = 0;
+        nint credPtr = (nint)0;
+        try {
+            if (targetPtr == (nint)0 || credOut == (nint)0) { return null; }
+            Marshal.WriteIntPtr(credOut, (nint)0);
+            rc = NativeMemory.InvokeWithCC<int>("c", fnRead, targetPtr, 1, 0, credOut);
+            credPtr = Marshal.ReadIntPtr(credOut);
+        } finally {
+            if (credOut != (nint)0) { NativeMemory.Free(credOut); }
+            if (targetPtr != (nint)0) { Marshal.FreeHGlobal(targetPtr); }
+        }
         if (rc == 0 || credPtr == (nint)0) { return null; }
-
-        int blobSize = Marshal.ReadInt32(credPtr + 32);
-        nint blobPtr = Marshal.ReadIntPtr(credPtr + 40);
-        byte[] result = null;
-        if (blobSize >= 0 && blobSize <= Keychain.MaxSecretBytes) {
-            result = new byte[blobSize];
+        try {
+            int blobSize = Marshal.ReadInt32(credPtr + 32);
+            nint blobPtr = Marshal.ReadIntPtr(credPtr + 40);
+            if (blobSize < 0 || blobSize > Keychain.MaxSecretBytes) { return null; }
+            byte[] result = new byte[blobSize];
             if (blobSize > 0 && blobPtr != (nint)0) {
                 NativeMemory.Copy((nint)result, blobPtr, blobSize);
             }
+            return result;
+        } finally {
+            if (fnFree != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnFree, credPtr); }
         }
-        if (fnFree != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnFree, credPtr); }
-        return result;
 #elif LINUX && !ANDROID && !OHOS
         List<string> args = new List<string>();
         args.Add("lookup");
@@ -357,33 +363,41 @@ public class Keychain {
         NativeMemory.Copy(accPtr, (nint)accBytes, accBytes.Length);
 
         nint itemRefOut = NativeMemory.Alloc(8);
-        if (itemRefOut == (nint)0) {
+        int findStatus = -1;
+        nint itemRef = (nint)0;
+        try {
+            if (itemRefOut == (nint)0) { return false; }
+            Marshal.WriteIntPtr(itemRefOut, (nint)0);
+            findStatus = NativeMemory.InvokeWithCC<int>(
+                "c", fnFind,
+                (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
+                (nint)0, (nint)0, itemRefOut);
+            itemRef = Marshal.ReadIntPtr(itemRefOut);
+        } finally {
+            if (itemRefOut != (nint)0) { NativeMemory.Free(itemRefOut); }
             NativeMemory.Free(accPtr);
             NativeMemory.Free(svcPtr);
-            return false;
         }
-        Marshal.WriteIntPtr(itemRefOut, (nint)0);
-        int findStatus = NativeMemory.InvokeWithCC<int>(
-            "c", fnFind,
-            (nint)0, svcBytes.Length, svcPtr, accBytes.Length, accPtr,
-            (nint)0, (nint)0, itemRefOut);
-        nint itemRef = Marshal.ReadIntPtr(itemRefOut);
-        NativeMemory.Free(itemRefOut);
-        NativeMemory.Free(accPtr);
-        NativeMemory.Free(svcPtr);
         if (findStatus != 0 || itemRef == (nint)0) { return false; }
-        int delStatus = NativeMemory.InvokeWithCC<int>("c", fnDel, itemRef);
-        if (fnRelease != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnRelease, itemRef); }
-        return delStatus == 0;
+        try {
+            int delStatus = NativeMemory.InvokeWithCC<int>("c", fnDel, itemRef);
+            return delStatus == 0;
+        } finally {
+            if (fnRelease != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnRelease, itemRef); }
+        }
 #elif WINDOWS
         nint adv = Interop.Load("Advapi32.dll");
         if (adv == (nint)0) { return false; }
         nint fnDel = Interop.Symbol(adv, "CredDeleteA");
         if (fnDel == (nint)0) { return false; }
         nint targetPtr = Marshal.StringToHGlobalUtf8(service + ":" + account);
-        int rc = NativeMemory.InvokeWithCC<int>("c", fnDel, targetPtr, 1, 0);
-        Marshal.FreeHGlobal(targetPtr);
-        return rc != 0;
+        if (targetPtr == (nint)0) { return false; }
+        try {
+            int rc = NativeMemory.InvokeWithCC<int>("c", fnDel, targetPtr, 1, 0);
+            return rc != 0;
+        } finally {
+            Marshal.FreeHGlobal(targetPtr);
+        }
 #elif LINUX && !ANDROID && !OHOS
         List<string> args = new List<string>();
         args.Add("clear");
