@@ -678,8 +678,8 @@ public class Keychain {
         if (this.inMemory) {
             string key = Keychain.MakeKey(service, account);
             lock (this.sync) {
-                if (!this.memItems.ContainsKey(key)) { return null; }
-                KeychainItem item = this.memItems[key];
+                KeychainItem item = null;
+                if (!this.memItems.TryGetValue(key, out item)) { return null; }
                 byte[] src = item.Secret;
                 byte[] copy = new byte[src.Length];
                 if (src.Length > 0) { NativeMemory.Copy((nint)copy, (nint)src, src.Length); }
@@ -714,8 +714,8 @@ public class Keychain {
         if (this.inMemory) {
             string key = Keychain.MakeKey(service, account);
             lock (this.sync) {
-                if (!this.memItems.ContainsKey(key)) { return false; }
-                KeychainItem item = this.memItems[key];
+                KeychainItem item = null;
+                if (!this.memItems.TryGetValue(key, out item)) { return false; }
                 if (item.Secret.Length > 0) {
                     NativeMemory.Fill((nint)item.Secret, 0, item.Secret.Length);
                 }
