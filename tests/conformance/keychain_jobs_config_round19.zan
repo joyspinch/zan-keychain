@@ -37,7 +37,7 @@ public class Program {
         Console.WriteLine("kc_del=" + (delOk && !kc.Has("a:b", "c") && kc.Has("a", "b:c") ? "1" : "0"));
 
         // 2. Zan.Jobs: FileJobStorage path/dir guards & CronExpression length/overflow guards
-        string tmpDir = "/tmp/zan_r19_test_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        string tmpDir = "build/_probe/zan_r19_test_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
         Directory.CreateDirectory(tmpDir);
 
         bool jobCtrlReject = false;
