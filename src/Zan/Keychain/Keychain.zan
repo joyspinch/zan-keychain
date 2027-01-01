@@ -77,6 +77,12 @@ public class Keychain {
             if (this.vaultOnly) { return "EncryptedVault.Keychain"; }
 #if MACOS
             return "macOS.Security.Keychain";
+#elif IOS
+            return "iOS.Security.Keychain";
+#elif ANDROID
+            return "Android.KeyStore.AESGCM";
+#elif OHOS
+            return "HarmonyOS.HUKS+Vault";
 #elif WINDOWS
             return "Windows.CredMan+DPAPI";
 #elif LINUX && !ANDROID && !OHOS
@@ -459,6 +465,10 @@ public class Keychain {
             if (userPtr != (nint)0) { Marshal.FreeHGlobal(userPtr); }
             if (targetPtr != (nint)0) { Marshal.FreeHGlobal(targetPtr); }
         }
+#elif IOS
+        return MobileKeychain.IosSetBytes(service, account, secret);
+#elif ANDROID
+        return MobileKeychain.AndroidSetBytes(service, account, secret);
 #else
         return false;
 #endif
@@ -554,6 +564,10 @@ public class Keychain {
         ProcessResult res = Process.CaptureSafe("secret-tool", args, 3000);
         if (res.exitCode != 0 || res.lines.Count == 0) { return null; }
         return Encoding.UTF8.GetBytes(res.lines[0]);
+#elif IOS
+        return MobileKeychain.IosGetBytes(service, account);
+#elif ANDROID
+        return MobileKeychain.AndroidGetBytes(service, account);
 #else
         return null;
 #endif
@@ -625,6 +639,10 @@ public class Keychain {
         args.Add("account");
         args.Add(account);
         return Process.RunSafe("secret-tool", args, 3000) == 0;
+#elif IOS
+        return MobileKeychain.IosDelete(service, account);
+#elif ANDROID
+        return MobileKeychain.AndroidDelete(service, account);
 #else
         return false;
 #endif

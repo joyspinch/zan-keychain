@@ -1,0 +1,322 @@
+#if IOS || ANDROID
+using System;
+using System.Text;
+
+namespace Zan.Keychain;
+
+// 移动端硬件安全存储（iOS Security.framework SecItem* / Android KeyStore AES-256-GCM）。
+internal class MobileKeychain {
+#if IOS
+    private static nint ObjcCls(nint fnCls, string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", fnCls, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint ObjcSel(nint fnSel, string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", fnSel, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint MakeNsString(nint fnCls, nint fnSel, nint fnSend, string s) {
+        nint cls = MobileKeychain.ObjcCls(fnCls, "NSString");
+        if (cls == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(s != null ? s : "");
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", fnSend, cls, MobileKeychain.ObjcSel(fnSel, "stringWithUTF8String:"), p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint ReadSecConst(nint sec, string sym) {
+        nint p = Interop.Symbol(sec, sym);
+        return p != (nint)0 ? Marshal.ReadIntPtr(p, 0) : (nint)0;
+    }
+
+    private static nint BuildQuery(nint sec, nint fnCls, nint fnSel, nint fnSend, string service, string account) {
+        nint dictCls = MobileKeychain.ObjcCls(fnCls, "NSMutableDictionary");
+        if (dictCls == (nint)0) { return (nint)0; }
+        nint dict = NativeMemory.InvokeWithCC<nint>("c", fnSend, dictCls, MobileKeychain.ObjcSel(fnSel, "dictionary"));
+        if (dict == (nint)0) { return (nint)0; }
+        nint kClass = MobileKeychain.ReadSecConst(sec, "kSecClass");
+        nint kGenPw = MobileKeychain.ReadSecConst(sec, "kSecClassGenericPassword");
+        nint kSvc = MobileKeychain.ReadSecConst(sec, "kSecAttrService");
+        nint kAcc = MobileKeychain.ReadSecConst(sec, "kSecAttrAccount");
+        if (kClass == (nint)0 || kGenPw == (nint)0 || kSvc == (nint)0 || kAcc == (nint)0) { return (nint)0; }
+        nint selSet = MobileKeychain.ObjcSel(fnSel, "setObject:forKey:");
+        NativeMemory.InvokeWithCC<int>("c", fnSend, dict, selSet, kGenPw, kClass);
+        NativeMemory.InvokeWithCC<int>("c", fnSend, dict, selSet, MobileKeychain.MakeNsString(fnCls, fnSel, fnSend, service), kSvc);
+        NativeMemory.InvokeWithCC<int>("c", fnSend, dict, selSet, MobileKeychain.MakeNsString(fnCls, fnSel, fnSend, account), kAcc);
+        return dict;
+    }
+
+    internal static bool IosSetBytes(string service, string account, byte[] secret) {
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint fnd = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+        nint sec = Interop.Load("/System/Library/Frameworks/Security.framework/Security");
+        if (objc == (nint)0 || fnd == (nint)0 || sec == (nint)0) { return false; }
+        nint fnCls = Interop.Symbol(objc, "objc_getClass");
+        nint fnSel = Interop.Symbol(objc, "sel_registerName");
+        nint fnSend = Interop.Symbol(objc, "objc_msgSend");
+        nint fnDel = Interop.Symbol(sec, "SecItemDelete");
+        nint fnAdd = Interop.Symbol(sec, "SecItemAdd");
+        if (fnCls == (nint)0 || fnSel == (nint)0 || fnSend == (nint)0 || fnDel == (nint)0 || fnAdd == (nint)0) { return false; }
+        nint query = MobileKeychain.BuildQuery(sec, fnCls, fnSel, fnSend, service, account);
+        if (query == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", fnDel, query);
+        nint dataCls = MobileKeychain.ObjcCls(fnCls, "NSData");
+        nint kVal = MobileKeychain.ReadSecConst(sec, "kSecValueData");
+        if (dataCls == (nint)0 || kVal == (nint)0) { return false; }
+        nint nsData = secret.Length > 0
+            ? NativeMemory.InvokeWithCC<nint>("c", fnSend, dataCls, MobileKeychain.ObjcSel(fnSel, "dataWithBytes:length:"), (nint)secret, (long)secret.Length)
+            : NativeMemory.InvokeWithCC<nint>("c", fnSend, dataCls, MobileKeychain.ObjcSel(fnSel, "data"));
+        if (nsData == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", fnSend, query, MobileKeychain.ObjcSel(fnSel, "setObject:forKey:"), nsData, kVal);
+        return NativeMemory.InvokeWithCC<int>("c", fnAdd, query, (nint)0) == 0;
+    }
+
+    internal static byte[]? IosGetBytes(string service, string account) {
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint fnd = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+        nint sec = Interop.Load("/System/Library/Frameworks/Security.framework/Security");
+        nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        if (objc == (nint)0 || fnd == (nint)0 || sec == (nint)0 || cf == (nint)0) { return null; }
+        nint fnCls = Interop.Symbol(objc, "objc_getClass");
+        nint fnSel = Interop.Symbol(objc, "sel_registerName");
+        nint fnSend = Interop.Symbol(objc, "objc_msgSend");
+        nint fnCopy = Interop.Symbol(sec, "SecItemCopyMatching");
+        nint fnRel = Interop.Symbol(cf, "CFRelease");
+        nint kTruePtr = Interop.Symbol(cf, "kCFBooleanTrue");
+        if (fnCls == (nint)0 || fnSel == (nint)0 || fnSend == (nint)0 || fnCopy == (nint)0 || kTruePtr == (nint)0) { return null; }
+        nint query = MobileKeychain.BuildQuery(sec, fnCls, fnSel, fnSend, service, account);
+        if (query == (nint)0) { return null; }
+        nint kRet = MobileKeychain.ReadSecConst(sec, "kSecReturnData");
+        if (kRet == (nint)0) { return null; }
+        NativeMemory.InvokeWithCC<int>("c", fnSend, query, MobileKeychain.ObjcSel(fnSel, "setObject:forKey:"), Marshal.ReadIntPtr(kTruePtr, 0), kRet);
+        nint outRef = NativeMemory.Alloc(8);
+        if (outRef == (nint)0) { return null; }
+        nint dataObj = (nint)0;
+        try {
+            Marshal.WriteIntPtr(outRef, 0, (nint)0);
+            int st = NativeMemory.InvokeWithCC<int>("c", fnCopy, query, outRef);
+            dataObj = Marshal.ReadIntPtr(outRef, 0);
+            if (st != 0 || dataObj == (nint)0) { return null; }
+            long len = NativeMemory.InvokeWithCC<long>("c", fnSend, dataObj, MobileKeychain.ObjcSel(fnSel, "length"));
+            if (len < 0L || len > 16777216L) { return null; }
+            byte[] res = new byte[(int)len];
+            if (len > 0L) {
+                nint bytesPtr = NativeMemory.InvokeWithCC<nint>("c", fnSend, dataObj, MobileKeychain.ObjcSel(fnSel, "bytes"));
+                if (bytesPtr != (nint)0) { NativeMemory.Copy((nint)res, bytesPtr, (int)len); }
+            }
+            return res;
+        } finally {
+            if (dataObj != (nint)0 && fnRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnRel, dataObj); }
+            NativeMemory.Free(outRef);
+        }
+    }
+
+    internal static bool IosDelete(string service, string account) {
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint fnd = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+        nint sec = Interop.Load("/System/Library/Frameworks/Security.framework/Security");
+        if (objc == (nint)0 || fnd == (nint)0 || sec == (nint)0) { return false; }
+        nint fnCls = Interop.Symbol(objc, "objc_getClass");
+        nint fnSel = Interop.Symbol(objc, "sel_registerName");
+        nint fnSend = Interop.Symbol(objc, "objc_msgSend");
+        nint fnDel = Interop.Symbol(sec, "SecItemDelete");
+        if (fnCls == (nint)0 || fnSel == (nint)0 || fnSend == (nint)0 || fnDel == (nint)0) { return false; }
+        nint query = MobileKeychain.BuildQuery(sec, fnCls, fnSel, fnSend, service, account);
+        if (query == (nint)0) { return false; }
+        return NativeMemory.InvokeWithCC<int>("c", fnDel, query) == 0;
+    }
+#endif
+
+#if ANDROID
+    private static readonly object jniLock = new object();
+    private static bool jniBound = false;
+    private static nint jvm = (nint)0;
+    private static nint activity = (nint)0;
+    private static nint ksCls = (nint)0;
+    private static nint scratch = (nint)0;
+    private static nint mSet = (nint)0;
+    private static nint mGet = (nint)0;
+    private static nint mDel = (nint)0;
+
+    private static nint JniFn(nint env, int idx) {
+        nint vt = Marshal.ReadIntPtr(env, 0);
+        return Marshal.ReadIntPtr(vt, idx * 8);
+    }
+
+    private static void JniClearEx(nint env) {
+        if (NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 15), env) != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MobileKeychain.JniFn(env, 17), env);
+        }
+    }
+
+    private static nint GetEnv() {
+        if (MobileKeychain.jvm == (nint)0) { return (nint)0; }
+        if (MobileKeychain.scratch == (nint)0) { MobileKeychain.scratch = NativeMemory.Alloc(96); }
+        if (MobileKeychain.scratch == (nint)0) { return (nint)0; }
+        nint vt = Marshal.ReadIntPtr(MobileKeychain.jvm, 0);
+        nint fnGetEnv = Marshal.ReadIntPtr(vt, 48);
+        Marshal.WriteIntPtr(MobileKeychain.scratch, 0, (nint)0);
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnGetEnv, MobileKeychain.jvm, MobileKeychain.scratch, 65542);
+        if (rc == 0) { return Marshal.ReadIntPtr(MobileKeychain.scratch, 0); }
+        if (rc == -2) {
+            nint fnAttach = Marshal.ReadIntPtr(vt, 32);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", fnAttach, MobileKeychain.jvm, MobileKeychain.scratch, (nint)0) == 0) {
+                return Marshal.ReadIntPtr(MobileKeychain.scratch, 0);
+            }
+        }
+        return (nint)0;
+    }
+
+    private static nint GetStaticMid(nint env, nint cls, string name, string sig) {
+        nint pN = Marshal.StringToHGlobalUtf8(name);
+        nint pS = Marshal.StringToHGlobalUtf8(sig);
+        nint mid = NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 113), env, cls, pN, pS);
+        Marshal.FreeHGlobal(pN); Marshal.FreeHGlobal(pS);
+        MobileKeychain.JniClearEx(env);
+        return mid;
+    }
+
+    private static nint MakeJString(nint env, string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s != null ? s : "");
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 167), env, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static string ReadJString(nint env, nint jstr) {
+        if (env == (nint)0 || jstr == (nint)0) { return ""; }
+        nint utf = NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 169), env, jstr, (nint)0);
+        if (utf == (nint)0) { return ""; }
+        try {
+            string? s = Marshal.PtrToStringUtf8(utf);
+            return s != null ? s : "";
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", MobileKeychain.JniFn(env, 170), env, jstr, utf);
+        }
+    }
+
+    private static bool EnsureLoaded() {
+        lock (MobileKeychain.jniLock) {
+            if (MobileKeychain.jniBound) { return MobileKeychain.ksCls != (nint)0; }
+            MobileKeychain.jniBound = true;
+            nint selfLib = Interop.Load("libmain.so");
+            if (selfLib == (nint)0) { return false; }
+            nint fnCurApp = Interop.Symbol(selfLib, "zan_android_current_app");
+            if (fnCurApp == (nint)0) { return false; }
+            nint app = NativeMemory.InvokeWithCC<nint>("c", fnCurApp);
+            if (app == (nint)0) { return false; }
+            nint act = Marshal.ReadIntPtr(app, 24);
+            if (act == (nint)0) { return false; }
+            MobileKeychain.jvm = Marshal.ReadIntPtr(act, 8);
+            MobileKeychain.activity = Marshal.ReadIntPtr(act, 24);
+            if (MobileKeychain.jvm == (nint)0 || MobileKeychain.activity == (nint)0) { return false; }
+            nint env = MobileKeychain.GetEnv();
+            if (env == (nint)0) { return false; }
+            if (NativeMemory.InvokeWithCC<int>("c", MobileKeychain.JniFn(env, 19), env, 24) != 0) { return false; }
+            try {
+                nint actCls = NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 31), env, MobileKeychain.activity);
+                nint pGetCl = Marshal.StringToHGlobalUtf8("getClassLoader");
+                nint pGetClSig = Marshal.StringToHGlobalUtf8("()Ljava/lang/ClassLoader;");
+                nint mGetCl = NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 33), env, actCls, pGetCl, pGetClSig);
+                Marshal.FreeHGlobal(pGetCl); Marshal.FreeHGlobal(pGetClSig);
+                MobileKeychain.JniClearEx(env);
+                if (mGetCl == (nint)0) { return false; }
+                nint loader = NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 36), env, MobileKeychain.activity, mGetCl, MobileKeychain.scratch);
+                MobileKeychain.JniClearEx(env);
+                if (loader == (nint)0) { return false; }
+                nint loaderCls = NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 31), env, loader);
+                nint pLoad = Marshal.StringToHGlobalUtf8("loadClass");
+                nint pLoadSig = Marshal.StringToHGlobalUtf8("(Ljava/lang/String;)Ljava/lang/Class;");
+                nint mLoad = NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 33), env, loaderCls, pLoad, pLoadSig);
+                Marshal.FreeHGlobal(pLoad); Marshal.FreeHGlobal(pLoadSig);
+                MobileKeychain.JniClearEx(env);
+                if (mLoad == (nint)0) { return false; }
+                nint jClsName = MobileKeychain.MakeJString(env, "dev.zan.app.ZanKeystore");
+                if (jClsName == (nint)0) { return false; }
+                Marshal.WriteIntPtr(MobileKeychain.scratch, 16, jClsName);
+                nint localCls = NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 36), env, loader, mLoad, MobileKeychain.scratch + (nint)16);
+                MobileKeychain.JniClearEx(env);
+                if (localCls == (nint)0) { return false; }
+                MobileKeychain.mSet = MobileKeychain.GetStaticMid(env, localCls, "set", "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z");
+                MobileKeychain.mGet = MobileKeychain.GetStaticMid(env, localCls, "get", "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+                MobileKeychain.mDel = MobileKeychain.GetStaticMid(env, localCls, "delete", "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)Z");
+                MobileKeychain.ksCls = NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 21), env, localCls);
+                return MobileKeychain.ksCls != (nint)0;
+            } finally {
+                NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 20), env, (nint)0);
+            }
+        }
+    }
+
+    internal static bool AndroidSetBytes(string service, string account, byte[] secret) {
+        if (!MobileKeychain.EnsureLoaded() || MobileKeychain.mSet == (nint)0) { return false; }
+        nint env = MobileKeychain.GetEnv();
+        if (env == (nint)0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", MobileKeychain.JniFn(env, 19), env, 8) != 0) { return false; }
+        try {
+            string b64 = Convert.ToBase64String(secret);
+            nint jSvc = MobileKeychain.MakeJString(env, service);
+            nint jAcc = MobileKeychain.MakeJString(env, account);
+            nint jVal = MobileKeychain.MakeJString(env, b64);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 32, MobileKeychain.activity);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 40, jSvc);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 48, jAcc);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 56, jVal);
+            int rc = NativeMemory.InvokeWithCC<int>("c", MobileKeychain.JniFn(env, 119), env, MobileKeychain.ksCls, MobileKeychain.mSet, MobileKeychain.scratch + (nint)32);
+            MobileKeychain.JniClearEx(env);
+            return rc != 0;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    internal static byte[]? AndroidGetBytes(string service, string account) {
+        if (!MobileKeychain.EnsureLoaded() || MobileKeychain.mGet == (nint)0) { return null; }
+        nint env = MobileKeychain.GetEnv();
+        if (env == (nint)0) { return null; }
+        if (NativeMemory.InvokeWithCC<int>("c", MobileKeychain.JniFn(env, 19), env, 8) != 0) { return null; }
+        string b64 = "";
+        try {
+            nint jSvc = MobileKeychain.MakeJString(env, service);
+            nint jAcc = MobileKeychain.MakeJString(env, account);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 32, MobileKeychain.activity);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 40, jSvc);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 48, jAcc);
+            nint jstr = NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 116), env, MobileKeychain.ksCls, MobileKeychain.mGet, MobileKeychain.scratch + (nint)32);
+            MobileKeychain.JniClearEx(env);
+            b64 = MobileKeychain.ReadJString(env, jstr);
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 20), env, (nint)0);
+        }
+        if (b64.Length == 0) { return null; }
+        try { return Convert.FromBase64String(b64); } catch (Exception) { return null; }
+    }
+
+    internal static bool AndroidDelete(string service, string account) {
+        if (!MobileKeychain.EnsureLoaded() || MobileKeychain.mDel == (nint)0) { return false; }
+        nint env = MobileKeychain.GetEnv();
+        if (env == (nint)0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", MobileKeychain.JniFn(env, 19), env, 8) != 0) { return false; }
+        try {
+            nint jSvc = MobileKeychain.MakeJString(env, service);
+            nint jAcc = MobileKeychain.MakeJString(env, account);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 32, MobileKeychain.activity);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 40, jSvc);
+            Marshal.WriteIntPtr(MobileKeychain.scratch, 48, jAcc);
+            int rc = NativeMemory.InvokeWithCC<int>("c", MobileKeychain.JniFn(env, 119), env, MobileKeychain.ksCls, MobileKeychain.mDel, MobileKeychain.scratch + (nint)32);
+            MobileKeychain.JniClearEx(env);
+            return rc != 0;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", MobileKeychain.JniFn(env, 20), env, (nint)0);
+        }
+    }
+#endif
+}
+#endif
