@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using Zan.Security.Cryptography;
@@ -296,68 +297,71 @@ public class Keychain {
     }
 
     private byte[]? VaultGetBytes(string service, string account) {
+        string vaultDir = "";
+        string path = "";
+        string masterKey = "";
         lock (this.sync) {
-            string vaultDir = this.ResolveVaultDir();
+            vaultDir = this.ResolveVaultDir();
             if (vaultDir.Length == 0) { return null; }
-            string path = this.VaultEntryPath(vaultDir, service, account);
+            path = this.VaultEntryPath(vaultDir, service, account);
             if (!File.Exists(path)) { return null; }
-            try {
-                long sz = File.GetSize64(path);
-                if (sz <= 0L || sz > (long)(Keychain.MaxSecretBytes * 2 + 256)) { return null; }
-                string raw = File.ReadAllText(path).Trim();
-                if (!raw.StartsWith(Keychain.VaultEnvelopePrefix)) { return null; }
-                string body = raw.Substring(Keychain.VaultEnvelopePrefix.Length);
-                int c1 = body.IndexOf(":");
-                if (c1 != 24) { return null; }
-                int c2 = body.IndexOf(":", c1 + 1);
-                if (c2 != 57) { return null; }
-                string ivHex = body.Substring(0, 24);
-                string tagHex = body.Substring(25, 32);
-                string ctHex = body.Substring(58);
-                if ((ctHex.Length % 2) != 0) { return null; }
-                int ctLen = ctHex.Length / 2;
-                if (ctLen > Keychain.MaxSecretBytes) { return null; }
+            masterKey = this.GetOrCreateVaultMasterKey(vaultDir);
+        }
+        if (masterKey.Length != 32) { return null; }
+        try {
+            long sz = File.GetSize64(path);
+            if (sz <= 0L || sz > (long)(Keychain.MaxSecretBytes * 2 + 256)) { return null; }
+            string raw = File.ReadAllText(path).Trim();
+            if (!raw.StartsWith(Keychain.VaultEnvelopePrefix)) { return null; }
+            string body = raw.Substring(Keychain.VaultEnvelopePrefix.Length);
+            int c1 = body.IndexOf(":");
+            if (c1 != 24) { return null; }
+            int c2 = body.IndexOf(":", c1 + 1);
+            if (c2 != 57) { return null; }
+            string ivHex = body.Substring(0, 24);
+            string tagHex = body.Substring(25, 32);
+            string ctHex = body.Substring(58);
+            if ((ctHex.Length % 2) != 0) { return null; }
+            int ctLen = ctHex.Length / 2;
+            if (ctLen > Keychain.MaxSecretBytes) { return null; }
 
-                string masterKey = this.GetOrCreateVaultMasterKey(vaultDir);
-                if (masterKey.Length != 32) { return null; }
-
-                byte[] ivBytes = Hex.Decode(ivHex);
-                byte[] tagBytes = Hex.Decode(tagHex);
-                if (ivBytes.Length < 12 || tagBytes.Length < 16) { return null; }
-                string ivStr = ivBytes.ToStr(0, 12);
-                string tagStr = tagBytes.ToStr(0, 16);
-                string ctStr = "";
-                if (ctLen > 0) {
-                    byte[] ctBytes = Hex.Decode(ctHex);
-                    if (ctBytes.Length < ctLen) { return null; }
-                    ctStr = ctBytes.ToStr(0, ctLen);
-                }
-                string aad = "zan-kc-v1|" + Keychain.MakeKey(service, account);
-                List<int> ok = new List<int>();
-                ok.Add(0);
-                byte[]? pt = AesGcm.Decrypt(masterKey, 32, ivStr, aad, aad.Length, ctStr, ctLen, tagStr, ok);
-                if (pt == null || ok[0] != -1) { return null; }
-                byte[] exact = new byte[ctLen];
-                if (ctLen > 0) { NativeMemory.Copy((nint)exact, (nint)pt, ctLen); }
-                return exact;
-            } catch (Exception) {
-                return null;
+            byte[] ivBytes = Hex.Decode(ivHex);
+            byte[] tagBytes = Hex.Decode(tagHex);
+            if (ivBytes.Length < 12 || tagBytes.Length < 16) { return null; }
+            string ivStr = ivBytes.ToStr(0, 12);
+            string tagStr = tagBytes.ToStr(0, 16);
+            string ctStr = "";
+            if (ctLen > 0) {
+                byte[] ctBytes = Hex.Decode(ctHex);
+                if (ctBytes.Length < ctLen) { return null; }
+                ctStr = ctBytes.ToStr(0, ctLen);
             }
+            string aad = "zan-kc-v1|" + Keychain.MakeKey(service, account);
+            List<int> ok = new List<int>();
+            ok.Add(0);
+            byte[]? pt = AesGcm.Decrypt(masterKey, 32, ivStr, aad, aad.Length, ctStr, ctLen, tagStr, ok);
+            if (pt == null || ok[0] != -1) { return null; }
+            byte[] exact = new byte[ctLen];
+            if (ctLen > 0) { NativeMemory.Copy((nint)exact, (nint)pt, ctLen); }
+            return exact;
+        } catch (Exception) {
+            return null;
         }
     }
 
     private bool VaultDelete(string service, string account) {
+        string path = "";
         lock (this.sync) {
             string vaultDir = this.ResolveVaultDir();
             if (vaultDir.Length == 0) { return false; }
-            string path = this.VaultEntryPath(vaultDir, service, account);
-            if (!File.Exists(path)) { return false; }
-            try {
-                File.Delete(path);
-                return !File.Exists(path);
-            } catch (Exception) {
-                return false;
-            }
+            path = this.VaultEntryPath(vaultDir, service, account);
+        }
+        if (!File.Exists(path)) { return false; }
+        try {
+            File.Delete(path);
+            return !File.Exists(path);
+        } catch (Exception) {
+            return false;
         }
     }
 
@@ -464,6 +468,57 @@ public class Keychain {
             }
             if (userPtr != (nint)0) { Marshal.FreeHGlobal(userPtr); }
             if (targetPtr != (nint)0) { Marshal.FreeHGlobal(targetPtr); }
+        }
+#elif LINUX && !ANDROID && !OHOS
+        // SecretService 仅接受 UTF-8 NUL 终止密码；含 NUL 字节时交由调用方回退至 AES-256-GCM 加密保险箱
+        for (int i = 0; i < secret.Length; i = i + 1) {
+            if (secret[i] == (byte)0) { return false; }
+        }
+        nint libsec = Interop.Load("libsecret-1.so.0");
+        if (libsec == (nint)0) { return false; }
+        nint fnStore = Interop.Symbol(libsec, "secret_password_store_sync");
+        if (fnStore == (nint)0) { return false; }
+        string secretText = secret.Length > 0 ? Encoding.UTF8.GetString(secret) : "";
+        // SecretSchema { const char *name; int flags; SecretSchemaAttribute attributes[32]; ... }
+        nint schema = NativeMemory.Alloc(576);
+        nint pSchemaName = Marshal.StringToHGlobalUtf8("org.freedesktop.Secret.Generic");
+        nint pAttrSvc = Marshal.StringToHGlobalUtf8("service");
+        nint pAttrAcc = Marshal.StringToHGlobalUtf8("account");
+        nint pColl = Marshal.StringToHGlobalUtf8("default");
+        nint pLabel = Marshal.StringToHGlobalUtf8(service + ":" + account);
+        nint pSecret = Marshal.StringToHGlobalUtf8(secretText);
+        nint pSvc = Marshal.StringToHGlobalUtf8(service);
+        nint pAcc = Marshal.StringToHGlobalUtf8(account);
+        try {
+            if (schema == (nint)0 || pSchemaName == (nint)0 || pAttrSvc == (nint)0 || pAttrAcc == (nint)0
+                || pColl == (nint)0 || pLabel == (nint)0 || pSecret == (nint)0 || pSvc == (nint)0 || pAcc == (nint)0) {
+                return false;
+            }
+            NativeMemory.Fill(schema, 0, 576);
+            Marshal.WriteIntPtr(schema, 0, pSchemaName);
+            Marshal.WriteInt32(schema, 8, 0); // SECRET_SCHEMA_NONE
+            Marshal.WriteIntPtr(schema, 16, pAttrSvc);
+            Marshal.WriteInt32(schema, 24, 0); // SECRET_SCHEMA_ATTRIBUTE_STRING
+            Marshal.WriteIntPtr(schema, 32, pAttrAcc);
+            Marshal.WriteInt32(schema, 40, 0); // SECRET_SCHEMA_ATTRIBUTE_STRING
+            int ok = NativeMemory.InvokeVariadic<int>(
+                fnStore, 6,
+                schema, pColl, pLabel, pSecret, (nint)0, (nint)0,
+                pAttrSvc, pSvc, pAttrAcc, pAcc, (nint)0);
+            return ok != 0;
+        } finally {
+            if (pSecret != (nint)0) {
+                if (secret.Length > 0) { NativeMemory.Fill(pSecret, 0, secret.Length); }
+                Marshal.FreeHGlobal(pSecret);
+            }
+            if (pAcc != (nint)0) { Marshal.FreeHGlobal(pAcc); }
+            if (pSvc != (nint)0) { Marshal.FreeHGlobal(pSvc); }
+            if (pLabel != (nint)0) { Marshal.FreeHGlobal(pLabel); }
+            if (pColl != (nint)0) { Marshal.FreeHGlobal(pColl); }
+            if (pAttrAcc != (nint)0) { Marshal.FreeHGlobal(pAttrAcc); }
+            if (pAttrSvc != (nint)0) { Marshal.FreeHGlobal(pAttrSvc); }
+            if (pSchemaName != (nint)0) { Marshal.FreeHGlobal(pSchemaName); }
+            if (schema != (nint)0) { NativeMemory.Free(schema); }
         }
 #elif IOS
         return MobileKeychain.IosSetBytes(service, account, secret);
